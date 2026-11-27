@@ -5,14 +5,14 @@
 ! dependent redundant switching-state capacitor-voltage
 ! balancing. Implements EPECS Chapter 3 (revised),
 ! Eqs. (6)-(23), on top of the base NL-PWM of
-! code_05_Lab-scale_New_method_8_Mode1~4.
+! code_05_Lab-scale_New_method_8_Mode1-4.
 !
 ! Sec.3.1 Base Si NLM + SiC residual PWM (unchanged) -> s0.
 !         Per-phase request B, Eqs. (6)-(7):
 !         e_bal = (max Vc - min Vc)/Vc* over the 6 SMs,
-!         B=1 if e_bal > 5 %, B=0 if e_bal <= 3 %, B(0)=0.
+!         B=1 if e_bal > 0.05, B=0 if e_bal <= 0.03, B(0)=0.
 ! Sec.3.2 P/N: integer-level window only. Candidate set
-!         R_l of Eq. (12), l = n_u-n_l in {-2,-1,1,2},
+!         R_l of Eq. (12), l = n_u-n_l = -2, -1, 1 or 2,
 !         base vector excluded (14 or 5 candidates).
 !         Z: all-bypass base -> R_Z of Eq. (13), one upper
 !         + one lower SM (9 candidates). Otherwise the
@@ -43,24 +43,18 @@
 ! 66 columns, so the script is valid as free-form Fortran
 ! and as fixed-form Fortran with a 6-column prefix.
 !
-! Signal ports used (unchanged from method 8):
-!   $Vap_ref, $Van_ref, $Vbp_ref, $Vbn_ref, $Vcp_ref, $Vcn_ref
-!   $Vcapsa(1..6), $Vcapsb(1..6), $Vcapsc(1..6)
-!   $Icma(1..2), $Icmb(1..2), $Icmc(1..2)
-!   $State, $PWM
-!   $Sa(1..6), $Sb(1..6), $Sc(1..6)
+! NOTE: PSCAD substitutes dollar-sign keys even inside
+! comments, so comments in this script never use them.
 !
-! Literal parameters ($L_ARM and $R_ARM are NEW, Eq. (15)):
-!   $C_SI         Si-SM capacitance [F]
-!   $C_SIC        SiC-SM capacitance [F]
-!   $IV_UNIT_GAIN GAIN*I is in the current unit consistent
-!                 with the Vc unit:
-!                 1.0   for Vc[kV],I[kA] or Vc[V],I[A]
-!                 0.001 for Vc[kV],I[A]
-!   $L_ARM        arm inductance, L_u = L_l [H]  (> 0)
-!   $R_ARM        arm resistance, R_u = R_l [ohm] (>= 0)
-!   With these, dVc/dt = s*GAIN*I/C, and L*d(GAIN*I)/dt
-!   and R*GAIN*I are in the Vc unit.
+! Signal ports used (unchanged from method 8):
+!   Vap_ref, Van_ref, Vbp_ref, Vbn_ref, Vcp_ref, Vcn_ref
+!   Vcapsa(1..6), Vcapsb(1..6), Vcapsc(1..6)
+!   Icma(1..2), Icmb(1..2), Icmc(1..2)
+!   State, PWM
+!   Sa(1..6), Sb(1..6), Sc(1..6)
+! No component parameters are needed. The five physical
+! values (CAP_SI, CAP_SIC, GAIN, LARM, RARM) are entered in
+! the first block of the constants section below.
 !
 ! Persistent storage of this instance:
 !   STORI 23 integers, STORF 28 reals (method 8: 9 and 4).
@@ -68,7 +62,7 @@
 !   update it to these counts.
 !
 ! Assumptions to verify in the PSCAD model:
-!  1) $PWM is the 0..1 carrier of the SiC residual PWM.
+!  1) PWM is the 0..1 carrier of the SiC residual PWM.
 !  2) SIGN_U*I_U and SIGN_L*I_L follow Sec. 3.2.1: i_u from
 !     the upper stack terminal to the ac terminal, i_l from
 !     the ac terminal to the lower stack terminal, and a
@@ -83,7 +77,7 @@
 !  6) Feasibility is screened at SM insertion-command level.
 !     Stack switching order, HB complementary gating and
 !     dead time stay in the existing gate-drive layer.
-!  7) Values marked [PH] are NOT given numerically in
+!  7) Values marked (PH) are NOT given numerically in
 !     Chapter 3. They are placeholders that must be tuned
 !     and justified from PSCAD results.
 !==============================================================
@@ -285,6 +279,32 @@
 #LOCAL REAL XL0 5
 
 !==============================================================
+! USER INPUT: physical values of the PSCAD circuit
+! (replace the 0.0 entries with the actual values)
+!
+! CAP_SI  : Si-SM capacitance, in F
+! CAP_SIC : SiC-SM capacitance, in F
+! GAIN    : GAIN*I must be in the current unit consistent
+!           with the Vc unit:
+!             1.0   for Vc in kV and I in kA
+!                   (or Vc in V and I in A)
+!             0.001 for Vc in kV and I in A
+! LARM    : arm inductance L_u = L_l, in H (must be > 0)
+! RARM    : arm resistance R_u = R_l, in ohm (0.0 allowed)
+! Then dVc/dt = s*GAIN*I/C, and L*d(GAIN*I)/dt and R*GAIN*I
+! are in the Vc unit (Eqs. (9), (14), (15)).
+!
+! While CAP_SI, CAP_SIC, GAIN or LARM is 0.0 the additional
+! balancing stays OFF. Base NL-PWM and the absolute-voltage
+! protection still run.
+!==============================================================
+CAP_SI  = 0.0
+CAP_SIC = 0.0
+GAIN    = 0.0
+LARM    = 0.0
+RARM    = 0.0
+
+!==============================================================
 ! Tunable constants
 !==============================================================
 ! Levels and nominal SM voltage
@@ -292,39 +312,39 @@ lv1     = 125.0
 VSM_REF = 0.125
 REF2VC  = VSM_REF/lv1
 
-! Balancing request, Eqs. (6)-(7)          [Chapter 3 values]
+! Balancing request, Eqs. (6)-(7)          (Chapter 3 values)
 E_ON  = 0.05
 E_OFF = 0.03
 
-! Integer-level tolerance, Sec. 3.2.2      [Chapter 3 value]
+! Integer-level tolerance, Sec. 3.2.2      (Chapter 3 value)
 EPS_L = 1.0E-6
 
-! Absolute-voltage protection          [unchanged, method 8]
+! Absolute-voltage protection          (unchanged, method 8)
 V_HARD_LOW  = 0.110
 V_HARD_HIGH = 0.140
 V_REC_LOW   = 0.115
 V_REC_HIGH  = 0.135
 
 ! Feasibility limits, Eq. (16)
-! eps_D,X in the Vc unit (method 8 VERR_PN/Z_MAX)      [PH]
+! eps_D,X in the Vc unit (method 8 VERR_PN/Z_MAX)      (PH)
 EPS_DV_PN = 0.003125
 EPS_DV_Z  = 0.00625
-! Current limits in the unit of $Icm*                  [PH]
+! Current limits in the unit of the Icm inputs         (PH)
 ! (I_MAX = method 8 I_BAL_MAX)
 I_MAX   = 10.0
 I_C_MAX = 10.0
 DI_MAX  = 1.0
-! Capacitor-voltage band in the Vc unit                [PH]
+! Capacitor-voltage band in the Vc unit                (PH)
 ! (= method 8 protection band)
 V_MIN = 0.110
 V_MAX = 0.140
 
-! Additional volt-second limits, Eq. (17)              [PH]
-! A_MAX in the unit of $Icm*, Z_MAX in (Vc unit)*s
+! Additional volt-second limits, Eq. (17)              (PH)
+! A_MAX in the unit of the Icm inputs, Z_MAX in Vc unit*s
 A_MAX = 1.0
 Z_MAX = 1.25E-5
 
-! Cost weights, Eqs. (18)-(22)                         [PH]
+! Cost weights, Eqs. (18)-(22)                         (PH)
 ! Over H = DELT the J_bal gain of a candidate is of the
 ! order of (spread)*(dVc per step)/Vc*, i.e. very small,
 ! so W_SW and EPS_J are scaled down. Re-tune them with the
@@ -338,11 +358,11 @@ LAM_SI  = 1.0
 LAM_SIC = 0.5
 EPS_J   = 1.0E-12
 
-! Additional-vector timing, Eq. (23) [s]               [PH]
+! Additional-vector timing, Eq. (23), in s             (PH)
 T_PULSE_MAX = 2.0E-4
 T_GAP       = 1.0E-3
 
-! Prediction validity, Sec. 3.3                        [PH]
+! Prediction validity, Sec. 3.3                        (PH)
 ! N_HIST_MIN  : regular steps needed after init/time jump
 ! N_SETTLE_MIN: steps needed after a P/Z/N change
 ! DT_TOL      : time-step continuity tolerance (x DELT)
@@ -355,10 +375,10 @@ SIGN_U = 1.0
 SIGN_L = 1.0
 
 !==============================================================
-! Fixed tables and physical parameters
+! Fixed tables and parameter check
 !==============================================================
 ! Gate-vector code: bit (k-1) is SM k, i.e. code =
-! sum s_k*2**(k-1); upper mask = SM1..3, lower = SM4..6.
+! sum s_k*2**(k-1), upper mask = SM1..3, lower = SM4..6.
 POW2(1) = 1
 POW2(2) = 2
 POW2(3) = 4
@@ -366,13 +386,8 @@ POW2(4) = 8
 POW2(5) = 16
 POW2(6) = 32
 
-! Invalid values disable additional balancing only; base
+! Invalid values disable additional balancing only. Base
 ! modulation and absolute protection keep running.
-GAIN    = $IV_UNIT_GAIN
-LARM    = $L_ARM
-RARM    = $R_ARM
-CAP_SI  = $C_SI
-CAP_SIC = $C_SIC
 PARAM_OK = 1
 IF (CAP_SI <= 0.0) PARAM_OK = 0
 IF (CAP_SIC <= 0.0) PARAM_OK = 0
@@ -431,14 +446,14 @@ STATE_IN = $State
 !   11..13  additional vector active flag(phase)
 !   14..16  held additional vector code(phase)
 !   17..19  base vector code at hold start(phase)
-!   20..22  previously applied vector code s^-(phase)
+!   20..22  previously applied vector code s_prev(phase)
 ! STORF offsets (28):
 !   0       previous call time
-!   1..3    i_u[n-1](phase), unit of $Icm*
-!   4..6    i_l[n-1](phase)
-!   7..9    v_u,applied[n-1](phase), Vc unit
-!   10..12  v_l,applied[n-1](phase)
-!   13..15  a_u(phase), Eq. (17), unit of $Icm*
+!   1..3    i_u(n-1) per phase, unit of the Icm inputs
+!   4..6    i_l(n-1) per phase
+!   7..9    v_u,applied(n-1) per phase, Vc unit
+!   10..12  v_l,applied(n-1) per phase
+!   13..15  a_u(phase), Eq. (17), unit of the Icm inputs
 !   16..18  a_l(phase)
 !   19..21  z_delta(phase), (Vc unit)*s
 !   22..24  additional vector start time(phase)
@@ -577,7 +592,7 @@ ENDDO
 !==============================================================
 ! Global absolute-voltage protection with recovery hysteresis
 ! (unchanged from method 8). Every Si and SiC SM is checked.
-! Kept separate from the 5 %/3 % relative request (Sec. 3.5).
+! Kept separate from the 0.05/0.03 relative request (3.5).
 !==============================================================
 ANY_HARD = 0
 ALL_RECOVER = 1
@@ -708,7 +723,7 @@ DO PHASE = 1,3
   NB_L = G_BASE(PHASE,4)+G_BASE(PHASE,5)+G_BASE(PHASE,6)
   BASE_CODE = MASK_BU+8*MASK_BL
 
-  ! s^- of Eq. (20): vector applied at the previous step
+  ! s_prev of Eq. (20): vector applied at the previous step
   DO k = 1,6
     G_PREV(k) = MOD(PREV_GCODE(PHASE)/POW2(k),2)
   ENDDO
@@ -730,9 +745,9 @@ DO PHASE = 1,3
   !------------------------------------------------------------
   ! Operating window.
   ! P/N (Sec. 3.2.2): both arm references are integer
-  !   multiples of Vc* (|v*/Vc* - nint(v*/Vc*)| <= EPS_L),
+  !   multiples of Vc*, ABS(v*/Vc* - NINT(v*/Vc*)) <= EPS_L,
   !   the base counts equal those integers, and
-  !   l = n_u - n_l is in {-2,-1,1,2} (Eq. 12).
+  !   l = n_u - n_l is -2, -1, 1 or 2 (Eq. 12).
   ! Z (Sec. 3.2.3): no integer-level condition.
   !------------------------------------------------------------
   WIN = 0
@@ -791,7 +806,7 @@ DO PHASE = 1,3
 
     IF ((START_OK == 1) .AND. (ITMP == 1)) THEN
       ! Eq. (12): every vector with n_u-n_l = l except s0
-      ! (|l| = 1: 15-1 = 14, |l| = 2: 6-1 = 5 candidates)
+      ! (l = +-1: 15-1 = 14, l = +-2: 6-1 = 5 candidates)
       CAND_EN = 1
       DO PU = 0,7
         CNT_U = MOD(PU,2)+MOD(PU/2,2)+MOD(PU/4,2)
@@ -818,7 +833,7 @@ DO PHASE = 1,3
     ELSEIF (START_OK == 1) THEN
       ! Sec. 3.2.3: Z-state base with inserted SMs. Keep the
       ! count of each arm and change the selection of BOTH
-      ! arms; a vector that changes one arm only is excluded.
+      ! arms. A vector that changes one arm only is excluded.
       CAND_EN = 1
       DO PU = 0,7
         CNT_U = MOD(PU,2)+MOD(PU/2,2)+MOD(PU/4,2)
@@ -857,7 +872,7 @@ DO PHASE = 1,3
     XU1 = GAIN*SIGN_U*IU_PREV(PHASE)
     XL1 = GAIN*SIGN_L*IL_PREV(PHASE)
 
-    ! Eq. (15): b_r = L di/dt + R i_avg + v_r,applied[n-1]
+    ! Eq. (15): b_r = L di/dt + R i_avg + v_r,applied(n-1)
     BU = LARM*(XU-XU1)/DELT+RARM*0.5*(XU+XU1)+VAPP_U(PHASE)
     BL = LARM*(XL-XL1)/DELT+RARM*0.5*(XL+XL1)+VAPP_L(PHASE)
 
@@ -881,7 +896,7 @@ DO PHASE = 1,3
       XSU = XU
       XSL = XL
 
-      ! IG = 1 is t; IG = 2..5 are the ends of 4 RK4 steps.
+      ! IG = 1 is t, IG = 2..5 are the ends of 4 RK4 steps.
       DO IG = 1,5
         IF (IG >= 2) THEN
           DO ST = 1,4
@@ -1007,7 +1022,7 @@ DO PHASE = 1,3
       JTOT_C = JBAL_C+W_STEP*JSTEP_MAX**2+W_SW*JSW_C
 
       IF (CI == 1) THEN
-        ! Base vector; J_sw(0) = 0 by Eq. (20)
+        ! Base vector, J_sw(0) = 0 by Eq. (20)
         JBAL0 = JBAL_C
         JTOT0 = JTOT_C
       ELSE
@@ -1085,7 +1100,7 @@ ENDDO
 
 !==============================================================
 ! Carrier-independent global Full NLM protection
-! (unchanged from method 8; overrides every vector above)
+! (unchanged from method 8, overrides every vector above)
 !==============================================================
 IF (PROTECT_MODE == 1) THEN
   DO PHASE = 1,3
@@ -1171,8 +1186,8 @@ IF ((PROTECT_MODE == 0) .AND. (PARAM_OK == 1)) THEN
 ENDIF
 
 !==============================================================
-! History for the next step: v_r,applied[n] of Eq. (15) and
-! s^- of Eq. (20), from the vector actually output.
+! History for the next step: v_r,applied(n) of Eq. (15) and
+! s_prev of Eq. (20), from the vector actually output.
 !==============================================================
 DO PHASE = 1,3
   VAPP_U(PHASE) = 0.0
