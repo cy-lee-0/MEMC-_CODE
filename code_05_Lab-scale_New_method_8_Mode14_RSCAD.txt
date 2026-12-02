@@ -1,0 +1,1678 @@
+VERSION:
+3.001
+
+#include "Modulator_Method8.h"
+
+STATIC:
+
+/*=============================================================================
+ *   - base Si NLM + SiC residual PWM
+ *   - external 12-state decoding
+ *   - all-18-SM absolute-voltage protection
+ *   - carrier-independent Full NLM in protection mode
+ *   - current-aware predictive three-layer balancing
+ *   - one-phase-at-a-time global selection
+ *   - PWM-period latch, hysteresis, minimum hold time and switching penalty
+ *   - Z-state candidate generation preserving upper/lower insertion counts
+ *   - measured-voltage output, arm-sum and volt-second constraints
+ *   - relaxed Mode 1/2: retain already inserted opposite-arm Si-SMs
+ *   - protected complementary PWM: opposite SiC must initially be OFF
+ *   - conservative P/N arm-sum guard (default includes Mode 3)
+ *     This deliberately blocks most Mode 3 additions until KVL verified.
+ *   - optional Z-state opposite-arm additional pair (Mode 5), OFF by default
+ *   - Mode 1/2: both PWM branches with opposite-arm Si swap
+ *   - Mode 4: non-duplicate arm masks, not repeated permutations
+ *   - candidate/apply consistent dual-branch feasibility screening
+ *   - voltage-difference diagnostic is not identical to ac terminal voltage
+ *   - explicit state/voltage/current candidate screening (model-limited)
+ *   - WARNING: KVL, semiconductor interlocks and internal current dynamics
+ *     require separate verification against the actual HMMC topology.
+ *
+ * RSCAD C translation of the PSCAD Fortran Modulator
+ * (code_05_Lab-scale_New_method_8_Mode14). Logic is unchanged.
+ *
+ * Signal ports (PSCAD array ports were split into scalar ports):
+ *   Inputs : Vap_ref, Van_ref, Vbp_ref, Vbn_ref, Vcp_ref, Vcn_ref
+ *            Vcapsa1..Vcapsa6, Vcapsb1..Vcapsb6, Vcapsc1..Vcapsc6
+ *            Icma1, Icma2, Icmb1, Icmb2, Icmc1, Icmc2
+ *              (1 = upper arm, 2 = lower arm)
+ *            State, PWM
+ *   Outputs: Sa1..Sa6, Sb1..Sb6, Sc1..Sc6
+ *
+ * PSCAD -> RSCAD changes (no logic change):
+ *   - Arrays keep the Fortran 1-based indices. Each array is declared one
+ *     element larger and element 0 is not used.
+ *   - STORI/STORF persistent storage -> STATIC variables (kept between
+ *     time steps). TIMEZERO -> FIRST_STEP flag set to 1 in RAM.
+ *   - EMTDC TIME -> TIME_NOW (advanced by DT_STEP every step).
+ *     EMTDC DELT -> DT_STEP (USER INPUT in RAM).
+ *   - Literal parameters C_SI, C_SIC, IV_UNIT_GAIN -> USER INPUT in RAM.
+ *     Default 0.0 keeps the extra balancing OFF (PARAM_OK = 0) while base
+ *     NL-PWM and absolute-voltage protection still run.
+ *   - Tunable constants are assigned once in RAM.
+ *   - No library calls: absolute values use sign checks (no math.h).
+ *
+ * IMPORTANT assumptions to verify in the RSCAD model:
+ *   1) PWM ranges from 0 to 1 and crosses 0.5 upward once per carrier period.
+ *   2) Positive measured arm current charges an inserted capacitor.
+ *      If an arm sensor is reversed, change SIGN_U or SIGN_L in RAM to -1.0.
+ *   3) State mapping is:
+ *      1 PPN, 2 NNP, 3 PNP, 4 NPN, 5 NPP, 6 PNN,
+ *      7 ZPN, 8 ZNP, 9 PZN, 10 NZP, 11 PNZ, 12 NPZ.
+ *   4) VNET=Vupper_ins-Vlower_ins is a screening PROXY only, not
+ *      a universal exact AC phase-voltage equation for the 3L HMMC.
+ *      Real KVL and main-switch conduction paths must be verified.
+ *   5) Mode 1/2 use Si-SM gate changes in both PWM branches. This may
+ *      cause Si IGBTs to switch at carrier frequency. NOT proof of
+ *      retaining low-frequency Si-NLM operation. Research only.
+ *===========================================================================*/
+
+/*------------------------------- USER INPUT --------------------------------*/
+double C_SI;
+double C_SIC;
+double IV_UNIT_GAIN;
+double DT_STEP;
+
+/*------------------- Persistent state (was STORI/STORF) --------------------*/
+int    FIRST_STEP;
+double TIME_NOW;
+
+/*--------------------------- Scalar integer locals -------------------------*/
+int PHASE;
+int ARM;
+int k;
+int CIDX;
+int C_COUNT;
+int PU;
+int PL;
+int U_IDX;
+int L_IDX;
+
+int STATE_INT;
+int NUM_CMD;
+int BASE_COUNT;
+int PWM_FLAG;
+int PWM_EXPECTED;
+int N_CMD;
+int N_U;
+int N_L;
+int N_SW;
+
+int IDX1;
+int IDX2;
+int IDX3;
+int SIC_IDX;
+int SI1_IDX;
+int SI2_IDX;
+int MIN_IDX;
+int MAX_IDX;
+
+int PARAM_OK;
+int ANY_HARD;
+int ALL_RECOVER;
+int CAND_OK;
+int ACTION_OK;
+int LATCH_OK;
+int RESELECT;
+
+int CARRIER_HIGH;
+int PREV_CARRIER_HIGH;
+int BAL_UPDATE;
+int PROTECT_MODE;
+int SEL_PHASE;
+int SEL_MODE;
+int SEL_U;
+int SEL_L;
+int HOLD_COUNT;
+int MIN_HOLD;
+int PN_SUM_POLICY;
+int Z_EXTRA_PAIR_ENABLE;
+int MASK_COUNT_U;
+int MASK_COUNT_L;
+int SEL_SIGN_U;
+int SEL_SIGN_L;
+int CUR_SIGN_U;
+int CUR_SIGN_L;
+
+int BEST_PHASE;
+int BEST_MODE;
+int BEST_U;
+int BEST_L;
+int BEST_SIGN_U;
+int BEST_SIGN_L;
+
+/*----------------------------- Integer arrays ------------------------------*/
+/* Fortran (1..N) indices are kept: size N+1, element 0 unused.             */
+int PHASE_MODE[4];
+int G_BASE[4][7];
+int G_FINAL[4][7];
+int G_TEST[7];
+int C_GATE[51][7];
+int C_MODE[51];
+int C_UCODE[51];
+int C_LCODE[51];
+
+/*----------------------------- Real scalar locals --------------------------*/
+double lv1;
+double VSM_REF;
+double BAL_ON;
+double BAL_OFF;
+double V_HARD_LOW;
+double V_HARD_HIGH;
+double V_REC_LOW;
+double V_REC_HIGH;
+double I_DIR_EPS;
+double I_BAL_MAX;
+double VERR_PN_MAX;
+double VERR_Z_MAX;
+double VSUM_Z_MAX;
+double VSUM_PN_TRANSFER_MAX;
+double MIN_GAIN;
+double SIGN_U;
+double SIGN_L;
+
+double W_SI;
+double W_SIC;
+double W_GROUP;
+double W_VOUT;
+double W_VSUM;
+double W_VSEC;
+double W_SW;
+
+double ARM_CUR;
+double VREF_CUR;
+double CAP_CUR;
+double DV_CUR;
+double T_PRED;
+double LAST_UPDATE_TIME;
+double E_NORM;
+double GLOBAL_DEV;
+double TEMP_REAL;
+
+double VNET_BASE;
+double VNET_CAND;
+double VSUM_BASE;
+double VSUM_CAND;
+double DVPH_CAND;
+double DVSUM_CAND;
+double ALT_DEV1;
+double ALT_DEV2;
+double JABS_BASE;
+double JABS_CAND;
+double W_ABS;
+double VERR_LIMIT;
+double VSEC_NORM;
+double VSEC_HARD;
+double EVOUT;
+double EVSUM;
+double EVSEC_BASE;
+double EVSEC_CAND;
+double ESW;
+
+double DSI_BASE;
+double DSIC_BASE;
+double DGROUP_BASE;
+double DSI_CAND;
+double DSIC_CAND;
+double DGROUP_CAND;
+double J_BAL_BASE;
+double J_BAL_CAND;
+double J_BASE;
+double J_CAND;
+double GAIN;
+double BEST_GAIN;
+
+/* Scratch values for Fortran x**2 (computed as x*x) */
+double SQ1;
+double SQ2;
+
+/* Absolute values computed without library calls */
+int    TEMP_INT;
+double ABS_IU;
+double ABS_IL;
+double ABS_DVPH;
+double ABS_DVSUM;
+double ABS_ALT1;
+double ABS_ALT2;
+double ABS_VSEC_NEW;
+double ABS_VSEC_OLD;
+
+/*------------------------------- Real arrays -------------------------------*/
+double VC[4][7];
+double VREF_U[4];
+double VREF_L[4];
+double I_U[4];
+double I_L[4];
+double VP_BASE[7];
+double VP_CAND[7];
+double EN_BASE[7];
+double EN_CAND[7];
+double VSEC_ACC[4];
+
+RAM_FUNCTIONS:
+
+
+RAM:
+
+/*=============================================================================
+ * USER INPUT
+ *   C_SI         : capacitance of each Si-SM capacitor [F]
+ *   C_SIC        : capacitance of each SiC-SM capacitor [F]
+ *   IV_UNIT_GAIN : unit conversion in dVc = I*dt/C
+ *                  1.0   for Vc[kV], I[kA] or Vc[V], I[A]
+ *                  0.001 for Vc[kV], I[A]
+ *   DT_STEP      : time step of this component in RSCAD [s]
+ * Any value <= 0.0 sets PARAM_OK = 0 (extra balancing OFF; base NL-PWM and
+ * absolute-voltage protection remain operational).
+ *===========================================================================*/
+C_SI         = 0.0;
+C_SIC        = 0.0;
+IV_UNIT_GAIN = 0.0;
+DT_STEP      = 0.0;
+
+/*=============================================================================
+ * Tunable constants
+ *===========================================================================*/
+lv1          = 125.0;
+VSM_REF      = 0.125;
+BAL_ON       = 0.00625;
+BAL_OFF      = 0.00400;
+V_HARD_LOW   = 0.110;
+V_HARD_HIGH  = 0.140;
+V_REC_LOW    = 0.115;
+V_REC_HIGH   = 0.135;
+I_DIR_EPS    = 0.01;
+I_BAL_MAX    = 10.0;
+VERR_PN_MAX  = 0.003125;
+VERR_Z_MAX   = 0.00625;
+VSUM_Z_MAX   = 0.00625;
+VSUM_PN_TRANSFER_MAX = 0.00625;
+/* 1: limit P/N arm-sum deviations for Mode 1/2 transfers.
+ * 2 (conservative DEFAULT): also limit Mode 3. Pair additions are
+ *   normally rejected unless physically compensated at the same time.
+ * 0 (legacy research comparison): no P/N arm-sum guard. NOT for HW. */
+PN_SUM_POLICY = 2;
+/* MODE 1/2: both on/off carrier branches must satisfy voltage screens.
+ * The lower/upper Si-SM exchange is a conditional PWM role transfer
+ * candidate, not a guarantee of low-frequency switching for Si-IGBT.
+ * This is an EMT-RESEARCH build; not qualified for power hardware.
+ * Optional Z-state paired insertion; leave OFF until Z-state KVL/current
+ * path and corresponding arm-sum permissible transient have been validated. */
+Z_EXTRA_PAIR_ENABLE = 0;
+MIN_GAIN     = 1.0E-5;
+MIN_HOLD     = 2;
+
+/* Existing-code current convention. Change only after sensor-polarity check. */
+SIGN_U       = 1.0;
+SIGN_L       = 1.0;
+
+/* Initial normalized cost weights; tune from simulation waveforms. */
+W_SI         = 1.0;
+W_SIC        = 1.0;
+W_GROUP      = 1.0;
+W_ABS        = 0.05;
+W_VOUT       = 0.01;
+W_VSUM       = 0.01;
+W_VSEC       = 0.01;
+W_SW         = 0.001;
+
+/* Energy-difference normalization corresponding approximately to BAL_ON. */
+SQ1 = (VSM_REF + BAL_ON) / VSM_REF;
+E_NORM = SQ1*SQ1 - 1.0;
+if (E_NORM <= 1.0E-12)
+{
+    E_NORM = 1.0;
+}
+
+/* Prediction parameters must be physically valid; otherwise extra balancing
+ * is disabled while base modulation and absolute protection remain operational.
+ * DT_STEP is checked here because it replaces the EMTDC time step DELT. */
+PARAM_OK = 1;
+if ((C_SI <= 0.0) || (C_SIC <= 0.0) ||
+    (IV_UNIT_GAIN <= 0.0) || (DT_STEP <= 0.0))
+{
+    PARAM_OK = 0;
+}
+
+/*=============================================================================
+ * Persistent state initialization (was STORI/STORF at TIMEZERO)
+ *===========================================================================*/
+FIRST_STEP        = 1;
+TIME_NOW          = 0.0;
+PREV_CARRIER_HIGH = 0;
+PROTECT_MODE      = 0;
+SEL_PHASE         = 0;
+SEL_MODE          = 0;
+SEL_U             = 0;
+SEL_L             = 0;
+HOLD_COUNT        = 0;
+SEL_SIGN_U        = 0;
+SEL_SIGN_L        = 0;
+LAST_UPDATE_TIME  = 0.0;
+VSEC_ACC[1]       = 0.0;
+VSEC_ACC[2]       = 0.0;
+VSEC_ACC[3]       = 0.0;
+
+CODE:
+
+/*=============================================================================
+ * Map the existing three-phase inputs into common local arrays
+ *===========================================================================*/
+VREF_U[1] = Vap_ref;
+VREF_L[1] = Van_ref;
+VREF_U[2] = Vbp_ref;
+VREF_L[2] = Vbn_ref;
+VREF_U[3] = Vcp_ref;
+VREF_L[3] = Vcn_ref;
+
+I_U[1] = Icma1;
+I_L[1] = Icma2;
+I_U[2] = Icmb1;
+I_L[2] = Icmb2;
+I_U[3] = Icmc1;
+I_L[3] = Icmc2;
+
+VC[1][1] = Vcapsa1;
+VC[1][2] = Vcapsa2;
+VC[1][3] = Vcapsa3;
+VC[1][4] = Vcapsa4;
+VC[1][5] = Vcapsa5;
+VC[1][6] = Vcapsa6;
+
+VC[2][1] = Vcapsb1;
+VC[2][2] = Vcapsb2;
+VC[2][3] = Vcapsb3;
+VC[2][4] = Vcapsb4;
+VC[2][5] = Vcapsb5;
+VC[2][6] = Vcapsb6;
+
+VC[3][1] = Vcapsc1;
+VC[3][2] = Vcapsc2;
+VC[3][3] = Vcapsc3;
+VC[3][4] = Vcapsc4;
+VC[3][5] = Vcapsc5;
+VC[3][6] = Vcapsc6;
+
+/*=============================================================================
+ * Persistent state local to this component instance
+ *   PREV_CARRIER_HIGH, PROTECT_MODE, SEL_PHASE, SEL_MODE, SEL_U, SEL_L,
+ *   HOLD_COUNT, SEL_SIGN_U, SEL_SIGN_L, LAST_UPDATE_TIME, VSEC_ACC[1..3]
+ *   are STATIC and keep their values between time steps.
+ * First time step (was TIMEZERO):
+ *===========================================================================*/
+if (FIRST_STEP == 1)
+{
+    if (PWM >= 0.5)
+        PREV_CARRIER_HIGH = 1;
+    else
+        PREV_CARRIER_HIGH = 0;
+
+    PROTECT_MODE = 0;
+    SEL_PHASE    = 0;
+    SEL_MODE     = 0;
+    SEL_U        = 0;
+    SEL_L        = 0;
+    HOLD_COUNT   = 0;
+    SEL_SIGN_U   = 0;
+    SEL_SIGN_L   = 0;
+
+    LAST_UPDATE_TIME = TIME_NOW;
+    VSEC_ACC[1] = 0.0;
+    VSEC_ACC[2] = 0.0;
+    VSEC_ACC[3] = 0.0;
+}
+
+/* One internal balancing update at the upward 0.5 crossing of the existing
+ * carrier. This removes the need for BAL_TICK or another external controller. */
+CARRIER_HIGH = 0;
+if (PWM >= 0.5)
+{
+    CARRIER_HIGH = 1;
+}
+
+BAL_UPDATE = 0;
+T_PRED = DT_STEP;
+if (FIRST_STEP == 0)
+{
+    if ((CARRIER_HIGH == 1) && (PREV_CARRIER_HIGH == 0))
+    {
+        BAL_UPDATE = 1;
+        T_PRED = TIME_NOW - LAST_UPDATE_TIME;
+        if (T_PRED <= 0.0)
+        {
+            T_PRED = DT_STEP;
+        }
+        LAST_UPDATE_TIME = TIME_NOW;
+    }
+}
+
+/*=============================================================================
+ * Decode the supplied 12-State signal
+ *===========================================================================*/
+STATE_INT = (int)(State + 0.5);
+for (PHASE = 1; PHASE <= 3; PHASE++)
+{
+    PHASE_MODE[PHASE] = 99;
+}
+
+if (STATE_INT == 1)
+{
+    PHASE_MODE[1] =  1;
+    PHASE_MODE[2] =  1;
+    PHASE_MODE[3] = -1;
+}
+else if (STATE_INT == 2)
+{
+    PHASE_MODE[1] = -1;
+    PHASE_MODE[2] = -1;
+    PHASE_MODE[3] =  1;
+}
+else if (STATE_INT == 3)
+{
+    PHASE_MODE[1] =  1;
+    PHASE_MODE[2] = -1;
+    PHASE_MODE[3] =  1;
+}
+else if (STATE_INT == 4)
+{
+    PHASE_MODE[1] = -1;
+    PHASE_MODE[2] =  1;
+    PHASE_MODE[3] = -1;
+}
+else if (STATE_INT == 5)
+{
+    PHASE_MODE[1] = -1;
+    PHASE_MODE[2] =  1;
+    PHASE_MODE[3] =  1;
+}
+else if (STATE_INT == 6)
+{
+    PHASE_MODE[1] =  1;
+    PHASE_MODE[2] = -1;
+    PHASE_MODE[3] = -1;
+}
+else if (STATE_INT == 7)
+{
+    PHASE_MODE[1] =  0;
+    PHASE_MODE[2] =  1;
+    PHASE_MODE[3] = -1;
+}
+else if (STATE_INT == 8)
+{
+    PHASE_MODE[1] =  0;
+    PHASE_MODE[2] = -1;
+    PHASE_MODE[3] =  1;
+}
+else if (STATE_INT == 9)
+{
+    PHASE_MODE[1] =  1;
+    PHASE_MODE[2] =  0;
+    PHASE_MODE[3] = -1;
+}
+else if (STATE_INT == 10)
+{
+    PHASE_MODE[1] = -1;
+    PHASE_MODE[2] =  0;
+    PHASE_MODE[3] =  1;
+}
+else if (STATE_INT == 11)
+{
+    PHASE_MODE[1] =  1;
+    PHASE_MODE[2] = -1;
+    PHASE_MODE[3] =  0;
+}
+else if (STATE_INT == 12)
+{
+    PHASE_MODE[1] = -1;
+    PHASE_MODE[2] =  1;
+    PHASE_MODE[3] =  0;
+}
+
+/*=============================================================================
+ * Global absolute-voltage protection with recovery hysteresis
+ * Every Si and SiC SM is checked.
+ *===========================================================================*/
+ANY_HARD = 0;
+ALL_RECOVER = 1;
+for (PHASE = 1; PHASE <= 3; PHASE++)
+{
+    for (k = 1; k <= 6; k++)
+    {
+        if ((VC[PHASE][k] <= V_HARD_LOW) ||
+            (VC[PHASE][k] >= V_HARD_HIGH))
+        {
+            ANY_HARD = 1;
+        }
+        if ((VC[PHASE][k] < V_REC_LOW) ||
+            (VC[PHASE][k] > V_REC_HIGH))
+        {
+            ALL_RECOVER = 0;
+        }
+    }
+}
+
+if ((PROTECT_MODE == 0) && (ANY_HARD == 1))
+{
+    PROTECT_MODE = 1;
+}
+else if ((PROTECT_MODE == 1) && (ALL_RECOVER == 1))
+{
+    PROTECT_MODE = 0;
+}
+
+if (PROTECT_MODE == 1)
+{
+    SEL_PHASE = 0;
+    SEL_MODE = 0;
+    SEL_U = 0;
+    SEL_L = 0;
+    HOLD_COUNT = 0;
+    SEL_SIGN_U = 0;
+    SEL_SIGN_L = 0;
+    for (PHASE = 1; PHASE <= 3; PHASE++)
+    {
+        VSEC_ACC[PHASE] = 0.0;
+    }
+}
+
+/*=============================================================================
+ * Base NLM + residual SiC PWM
+ * Normal imbalance never disables SiC PWM here; only protection changes mode.
+ *===========================================================================*/
+for (PHASE = 1; PHASE <= 3; PHASE++)
+{
+    for (k = 1; k <= 6; k++)
+    {
+        G_BASE[PHASE][k] = 0;
+    }
+
+    for (ARM = 1; ARM <= 2; ARM++)
+    {
+        if (ARM == 1)
+        {
+            SIC_IDX = 1;
+            SI1_IDX = 2;
+            SI2_IDX = 3;
+            VREF_CUR = VREF_U[PHASE];
+            ARM_CUR = SIGN_U*I_U[PHASE];
+        }
+        else
+        {
+            SIC_IDX = 6;
+            SI1_IDX = 4;
+            SI2_IDX = 5;
+            VREF_CUR = VREF_L[PHASE];
+            ARM_CUR = SIGN_L*I_L[PHASE];
+        }
+
+        NUM_CMD = 0;
+        if (VREF_CUR >= 2.0*lv1)
+        {
+            NUM_CMD = 3;
+        }
+        else if (VREF_CUR >= lv1)
+        {
+            NUM_CMD = 2;
+        }
+        else if (VREF_CUR >= 0.0)
+        {
+            NUM_CMD = 1;
+        }
+
+        BASE_COUNT = NUM_CMD - 1;
+        if (BASE_COUNT < 0) BASE_COUNT = 0;
+        if (BASE_COUNT > 2) BASE_COUNT = 2;
+
+        if (BASE_COUNT == 1)
+        {
+            if (ARM_CUR > 0.0)
+            {
+                if (VC[PHASE][SI1_IDX] <= VC[PHASE][SI2_IDX])
+                {
+                    G_BASE[PHASE][SI1_IDX] = 1;
+                }
+                else
+                {
+                    G_BASE[PHASE][SI2_IDX] = 1;
+                }
+            }
+            else
+            {
+                if (VC[PHASE][SI1_IDX] >= VC[PHASE][SI2_IDX])
+                {
+                    G_BASE[PHASE][SI1_IDX] = 1;
+                }
+                else
+                {
+                    G_BASE[PHASE][SI2_IDX] = 1;
+                }
+            }
+        }
+        else if (BASE_COUNT == 2)
+        {
+            G_BASE[PHASE][SI1_IDX] = 1;
+            G_BASE[PHASE][SI2_IDX] = 1;
+        }
+
+        PWM_FLAG = 0;
+        if (VREF_CUR >= 0.0)
+        {
+            if (((lv1*PWM) + (BASE_COUNT*lv1)) < VREF_CUR)
+            {
+                PWM_FLAG = 1;
+            }
+        }
+        if (PWM_FLAG == 1)
+        {
+            G_BASE[PHASE][SIC_IDX] = 1;
+        }
+    }
+}
+
+/* Default final pattern is the untouched base pattern. */
+for (PHASE = 1; PHASE <= 3; PHASE++)
+{
+    for (k = 1; k <= 6; k++)
+    {
+        G_FINAL[PHASE][k] = G_BASE[PHASE][k];
+    }
+}
+
+/*=============================================================================
+ * Balancing trigger metric: absolute deviation plus each of the three layers
+ *===========================================================================*/
+GLOBAL_DEV = 0.0;
+for (PHASE = 1; PHASE <= 3; PHASE++)
+{
+    for (k = 1; k <= 6; k++)
+    {
+        TEMP_REAL = VC[PHASE][k] - VSM_REF;
+        if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+        if (TEMP_REAL > GLOBAL_DEV) GLOBAL_DEV = TEMP_REAL;
+    }
+
+    TEMP_REAL = VC[PHASE][2] - VC[PHASE][3];
+    if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+    if (TEMP_REAL > GLOBAL_DEV) GLOBAL_DEV = TEMP_REAL;
+    TEMP_REAL = VC[PHASE][4] - VC[PHASE][5];
+    if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+    if (TEMP_REAL > GLOBAL_DEV) GLOBAL_DEV = TEMP_REAL;
+    TEMP_REAL = VC[PHASE][1] - VC[PHASE][6];
+    if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+    if (TEMP_REAL > GLOBAL_DEV) GLOBAL_DEV = TEMP_REAL;
+    TEMP_REAL = 0.5*(VC[PHASE][1] + VC[PHASE][6]) -
+                0.25*(VC[PHASE][2] + VC[PHASE][3] +
+                      VC[PHASE][4] + VC[PHASE][5]);
+    if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+    if (TEMP_REAL > GLOBAL_DEV) GLOBAL_DEV = TEMP_REAL;
+}
+
+/*=============================================================================
+ * Latch management and global candidate selection, once per carrier period
+ *===========================================================================*/
+if ((BAL_UPDATE == 1) && (PROTECT_MODE == 0))
+{
+    /* Check whether the currently latched rule is still state-compatible. */
+    LATCH_OK = 1;
+    if ((SEL_PHASE < 1) || (SEL_PHASE > 3)) LATCH_OK = 0;
+    if ((SEL_MODE < 1) || (SEL_MODE > 5)) LATCH_OK = 0;
+    if (LATCH_OK == 1)
+    {
+        if ((SEL_MODE == 1) && (PHASE_MODE[SEL_PHASE] != 1)) LATCH_OK = 0;
+        if ((SEL_MODE == 2) && (PHASE_MODE[SEL_PHASE] != -1)) LATCH_OK = 0;
+        if ((SEL_MODE == 3) &&
+            (PHASE_MODE[SEL_PHASE] != 1) &&
+            (PHASE_MODE[SEL_PHASE] != -1)) LATCH_OK = 0;
+        if ((SEL_MODE == 4) && (PHASE_MODE[SEL_PHASE] != 0)) LATCH_OK = 0;
+        if ((SEL_MODE == 5) && (PHASE_MODE[SEL_PHASE] != 0)) LATCH_OK = 0;
+        if ((SEL_MODE == 5) && (Z_EXTRA_PAIR_ENABLE == 0)) LATCH_OK = 0;
+    }
+
+    RESELECT = 0;
+    if (SEL_MODE > 0)
+    {
+        if ((GLOBAL_DEV <= BAL_OFF) || (LATCH_OK == 0) ||
+            (PARAM_OK == 0))
+        {
+            SEL_PHASE = 0;
+            SEL_MODE = 0;
+            SEL_U = 0;
+            SEL_L = 0;
+            HOLD_COUNT = 0;
+            SEL_SIGN_U = 0;
+            SEL_SIGN_L = 0;
+        }
+        else if (HOLD_COUNT < MIN_HOLD)
+        {
+            HOLD_COUNT = HOLD_COUNT + 1;
+        }
+        else
+        {
+            RESELECT = 1;
+        }
+    }
+
+    if ((SEL_MODE == 0) && (GLOBAL_DEV >= BAL_ON) &&
+        (PARAM_OK == 1))
+    {
+        RESELECT = 1;
+    }
+
+    if (RESELECT == 1)
+    {
+        BEST_GAIN = MIN_GAIN;
+        BEST_PHASE = 0;
+        BEST_MODE = 0;
+        BEST_U = 0;
+        BEST_L = 0;
+        BEST_SIGN_U = 0;
+        BEST_SIGN_L = 0;
+
+        for (PHASE = 1; PHASE <= 3; PHASE++)
+        {
+            CUR_SIGN_U = 0;
+            CUR_SIGN_L = 0;
+            if (SIGN_U*I_U[PHASE] > I_DIR_EPS) CUR_SIGN_U = 1;
+            if (SIGN_U*I_U[PHASE] < -I_DIR_EPS) CUR_SIGN_U = -1;
+            if (SIGN_L*I_L[PHASE] > I_DIR_EPS) CUR_SIGN_L = 1;
+            if (SIGN_L*I_L[PHASE] < -I_DIR_EPS) CUR_SIGN_L = -1;
+
+            ABS_IU = I_U[PHASE];
+            if (ABS_IU < 0.0) ABS_IU = -ABS_IU;
+            ABS_IL = I_L[PHASE];
+            if (ABS_IL < 0.0) ABS_IL = -ABS_IL;
+
+            C_COUNT = 0;
+
+            if ((CUR_SIGN_U != 0) && (CUR_SIGN_L != 0) &&
+                (ABS_IU <= I_BAL_MAX) &&
+                (ABS_IL <= I_BAL_MAX))
+            {
+                /*-------------------------------------------------------------
+                 * Mode 1 (P): upper SiC SM1 -> lower SiC SM6.
+                 * Two-carrier-branch equivalent-count candidate:
+                 *  b1=1: SM1 OFF, bypassed U-Si ON, lower unchanged.
+                 *  b1=0: SM1 stays OFF, already ON L-Si OFF, SM6 ON.
+                 * SM4/5 may be inserted; require one of them ON to SWAP.
+                 * SM6 must be OFF in the current BASE at candidate build.
+                 * Vdiff/Vsum for BOTH branches are screened below.
+                 * Si-SM may switch at the PWM carrier rate (research).
+                 *-----------------------------------------------------------*/
+                if ((PHASE_MODE[PHASE] == 1) &&
+                    (G_BASE[PHASE][6] == 0))
+                {
+                    PWM_EXPECTED = G_BASE[PHASE][1];
+                    for (U_IDX = 2; U_IDX <= 3; U_IDX++)
+                    {
+                        if (G_BASE[PHASE][U_IDX] == 0)
+                        {
+                            for (L_IDX = 4; L_IDX <= 5; L_IDX++)
+                            {
+                                if (G_BASE[PHASE][L_IDX] == 1)
+                                {
+                                    C_COUNT = C_COUNT + 1;
+                                    for (k = 1; k <= 6; k++)
+                                    {
+                                        C_GATE[C_COUNT][k] = G_BASE[PHASE][k];
+                                    }
+                                    C_GATE[C_COUNT][1] = 0;
+                                    if (PWM_EXPECTED == 1)
+                                    {
+                                        C_GATE[C_COUNT][U_IDX] = 1;
+                                    }
+                                    else
+                                    {
+                                        C_GATE[C_COUNT][L_IDX] = 0;
+                                        C_GATE[C_COUNT][6] = 1;
+                                    }
+                                    C_MODE[C_COUNT] = 1;
+                                    C_UCODE[C_COUNT] = U_IDX;
+                                    C_LCODE[C_COUNT] = L_IDX;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /*-------------------------------------------------------------
+                 * Mode 2 (N): lower SiC SM6 -> upper SiC SM1.
+                 *  b6=1: SM6 OFF, bypassed L-Si ON.
+                 *  b6=0: SM6 stays OFF, already ON U-Si OFF, SM1 ON.
+                 *-----------------------------------------------------------*/
+                if ((PHASE_MODE[PHASE] == -1) &&
+                    (G_BASE[PHASE][1] == 0))
+                {
+                    PWM_EXPECTED = G_BASE[PHASE][6];
+                    for (U_IDX = 2; U_IDX <= 3; U_IDX++)
+                    {
+                        if (G_BASE[PHASE][U_IDX] == 1)
+                        {
+                            for (L_IDX = 4; L_IDX <= 5; L_IDX++)
+                            {
+                                if (G_BASE[PHASE][L_IDX] == 0)
+                                {
+                                    C_COUNT = C_COUNT + 1;
+                                    for (k = 1; k <= 6; k++)
+                                    {
+                                        C_GATE[C_COUNT][k] = G_BASE[PHASE][k];
+                                    }
+                                    C_GATE[C_COUNT][6] = 0;
+                                    if (PWM_EXPECTED == 1)
+                                    {
+                                        C_GATE[C_COUNT][L_IDX] = 1;
+                                    }
+                                    else
+                                    {
+                                        C_GATE[C_COUNT][U_IDX] = 0;
+                                        C_GATE[C_COUNT][1] = 1;
+                                    }
+                                    C_MODE[C_COUNT] = 2;
+                                    C_UCODE[C_COUNT] = U_IDX;
+                                    C_LCODE[C_COUNT] = L_IDX;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /*-------------------------------------------------------------
+                 * Mode 3: P/N redundant upper-lower pair.
+                 *-----------------------------------------------------------*/
+                if ((PHASE_MODE[PHASE] == 1) || (PHASE_MODE[PHASE] == -1))
+                {
+                    for (U_IDX = 1; U_IDX <= 3; U_IDX++)
+                    {
+                        if (G_BASE[PHASE][U_IDX] == 0)
+                        {
+                            for (L_IDX = 4; L_IDX <= 6; L_IDX++)
+                            {
+                                if (G_BASE[PHASE][L_IDX] == 0)
+                                {
+                                    C_COUNT = C_COUNT + 1;
+                                    for (k = 1; k <= 6; k++)
+                                    {
+                                        C_GATE[C_COUNT][k] = G_BASE[PHASE][k];
+                                    }
+                                    C_GATE[C_COUNT][U_IDX] = 1;
+                                    C_GATE[C_COUNT][L_IDX] = 1;
+                                    C_MODE[C_COUNT] = 3;
+                                    C_UCODE[C_COUNT] = U_IDX;
+                                    C_LCODE[C_COUNT] = L_IDX;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /*-------------------------------------------------------------
+                 * Mode 4: Z-state non-duplicate upper/lower insertion masks.
+                 * PU/PL = 0..7 binary (bit0: first SM, bit1: second, bit2: third).
+                 * Keep EXACT base insertion count separately in each arm.
+                 * This enumerates <= 9 UNIQUE gate patterns, not 36 permutations.
+                 * Candidate with no gate change is screened out below.
+                 *-----------------------------------------------------------*/
+                if (PHASE_MODE[PHASE] == 0)
+                {
+                    N_U = 0;
+                    N_L = 0;
+                    for (k = 1; k <= 3; k++)
+                    {
+                        N_U = N_U + G_BASE[PHASE][k];
+                    }
+                    for (k = 4; k <= 6; k++)
+                    {
+                        N_L = N_L + G_BASE[PHASE][k];
+                    }
+                    for (PU = 0; PU <= 7; PU++)
+                    {
+                        MASK_COUNT_U = (PU % 2) + ((PU/2) % 2) + ((PU/4) % 2);
+                        if (MASK_COUNT_U == N_U)
+                        {
+                            for (PL = 0; PL <= 7; PL++)
+                            {
+                                MASK_COUNT_L = (PL % 2) + ((PL/2) % 2) + ((PL/4) % 2);
+                                if (MASK_COUNT_L == N_L)
+                                {
+                                    C_COUNT = C_COUNT + 1;
+                                    C_GATE[C_COUNT][1] = PU % 2;
+                                    C_GATE[C_COUNT][2] = (PU/2) % 2;
+                                    C_GATE[C_COUNT][3] = (PU/4) % 2;
+                                    C_GATE[C_COUNT][4] = PL % 2;
+                                    C_GATE[C_COUNT][5] = (PL/2) % 2;
+                                    C_GATE[C_COUNT][6] = (PL/4) % 2;
+                                    C_MODE[C_COUNT] = 4;
+                                    C_UCODE[C_COUNT] = PU;
+                                    C_LCODE[C_COUNT] = PL;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /*-------------------------------------------------------------
+                 * Mode 5 (optional research extension): Z-state additional pair.
+                 * Unlike Mode 4, adds one presently bypassed upper and lower SM.
+                 * All candidates still require the Z-state voltage-sum filter.
+                 * Default Z_EXTRA_PAIR_ENABLE=0 prevents unverified activation.
+                 * At most 36 + 9 = 45 Z candidates (< C_GATE array length 50).
+                 *-----------------------------------------------------------*/
+                if ((PHASE_MODE[PHASE] == 0) &&
+                    (Z_EXTRA_PAIR_ENABLE == 1))
+                {
+                    for (U_IDX = 1; U_IDX <= 3; U_IDX++)
+                    {
+                        if (G_BASE[PHASE][U_IDX] == 0)
+                        {
+                            for (L_IDX = 4; L_IDX <= 6; L_IDX++)
+                            {
+                                if (G_BASE[PHASE][L_IDX] == 0)
+                                {
+                                    C_COUNT = C_COUNT + 1;
+                                    for (k = 1; k <= 6; k++)
+                                    {
+                                        C_GATE[C_COUNT][k] = G_BASE[PHASE][k];
+                                    }
+                                    C_GATE[C_COUNT][U_IDX] = 1;
+                                    C_GATE[C_COUNT][L_IDX] = 1;
+                                    C_MODE[C_COUNT] = 5;
+                                    C_UCODE[C_COUNT] = U_IDX;
+                                    C_LCODE[C_COUNT] = L_IDX;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /*-------------------------------------------------------------
+             * Base next-period prediction and three-layer energy cost.
+             * IMPORTANT: This is a sample-and-hold gate prediction over T_PRED.
+             * It is NOT a full carrier-period integration of PWM duty/current.
+             * For publication-grade prediction validate against switch-level EMT.
+             * E=(Vc/Vref)^2 is capacitor energy normalized by each module's
+             * nominal 0.5*C*Vref^2; differing C values remain in dVc prediction.
+             *-----------------------------------------------------------*/
+            for (k = 1; k <= 6; k++)
+            {
+                if ((k == 1) || (k == 6))
+                {
+                    CAP_CUR = C_SIC;
+                }
+                else
+                {
+                    CAP_CUR = C_SI;
+                }
+                if (k <= 3)
+                {
+                    ARM_CUR = SIGN_U*I_U[PHASE];
+                }
+                else
+                {
+                    ARM_CUR = SIGN_L*I_L[PHASE];
+                }
+                DV_CUR = G_BASE[PHASE][k]*ARM_CUR*
+                         IV_UNIT_GAIN*T_PRED/CAP_CUR;
+                VP_BASE[k] = VC[PHASE][k] + DV_CUR;
+                SQ1 = VP_BASE[k]/VSM_REF;
+                EN_BASE[k] = SQ1*SQ1;
+            }
+
+            SQ1 = EN_BASE[2] - EN_BASE[3];
+            SQ2 = EN_BASE[4] - EN_BASE[5];
+            DSI_BASE = 0.5*(SQ1*SQ1 + SQ2*SQ2)/(E_NORM*E_NORM);
+            SQ1 = (EN_BASE[1] - EN_BASE[6])/E_NORM;
+            DSIC_BASE = SQ1*SQ1;
+            SQ1 = (0.5*(EN_BASE[1] + EN_BASE[6]) -
+                   0.25*(EN_BASE[2] + EN_BASE[3] +
+                         EN_BASE[4] + EN_BASE[5]))/E_NORM;
+            DGROUP_BASE = SQ1*SQ1;
+            JABS_BASE = 0.0;
+            for (k = 1; k <= 6; k++)
+            {
+                SQ1 = (VP_BASE[k] - VSM_REF)/BAL_ON;
+                JABS_BASE = JABS_BASE + SQ1*SQ1/6.0;
+            }
+            J_BAL_BASE = W_SI*DSI_BASE + W_SIC*DSIC_BASE +
+                         W_GROUP*DGROUP_BASE + W_ABS*JABS_BASE;
+
+            VNET_BASE = 0.0;
+            VSUM_BASE = 0.0;
+            for (k = 1; k <= 3; k++)
+            {
+                VNET_BASE = VNET_BASE + G_BASE[PHASE][k]*VC[PHASE][k];
+                VSUM_BASE = VSUM_BASE + G_BASE[PHASE][k]*VC[PHASE][k];
+            }
+            for (k = 4; k <= 6; k++)
+            {
+                VNET_BASE = VNET_BASE - G_BASE[PHASE][k]*VC[PHASE][k];
+                VSUM_BASE = VSUM_BASE + G_BASE[PHASE][k]*VC[PHASE][k];
+            }
+
+            VSEC_NORM = 4.0*BAL_ON*T_PRED;
+            if (VSEC_NORM < 1.0E-12) VSEC_NORM = 1.0E-12;
+            VSEC_HARD = 4.0*VSEC_NORM;
+            TEMP_REAL = VSEC_ACC[PHASE];
+            if (TEMP_REAL < 0.0) TEMP_REAL = -TEMP_REAL;
+            EVSEC_BASE = TEMP_REAL/VSEC_NORM;
+            J_BASE = J_BAL_BASE + W_VSEC*(EVSEC_BASE*EVSEC_BASE);
+
+            /*-------------------------------------------------------------
+             * Generic candidate evaluation.
+             *-----------------------------------------------------------*/
+            for (CIDX = 1; CIDX <= C_COUNT; CIDX++)
+            {
+                CAND_OK = 1;
+                N_SW = 0;
+                VNET_CAND = 0.0;
+                VSUM_CAND = 0.0;
+
+                for (k = 1; k <= 6; k++)
+                {
+                    TEMP_INT = C_GATE[CIDX][k] - G_BASE[PHASE][k];
+                    if (TEMP_INT < 0) TEMP_INT = -TEMP_INT;
+                    N_SW = N_SW + TEMP_INT;
+                }
+                if (N_SW == 0) CAND_OK = 0;
+
+                for (k = 1; k <= 3; k++)
+                {
+                    VNET_CAND = VNET_CAND +
+                                C_GATE[CIDX][k]*VC[PHASE][k];
+                    VSUM_CAND = VSUM_CAND +
+                                C_GATE[CIDX][k]*VC[PHASE][k];
+                }
+                for (k = 4; k <= 6; k++)
+                {
+                    VNET_CAND = VNET_CAND -
+                                C_GATE[CIDX][k]*VC[PHASE][k];
+                    VSUM_CAND = VSUM_CAND +
+                                C_GATE[CIDX][k]*VC[PHASE][k];
+                }
+
+                DVPH_CAND = VNET_CAND - VNET_BASE;
+                VERR_LIMIT = VERR_PN_MAX;
+                if (PHASE_MODE[PHASE] == 0)
+                {
+                    VERR_LIMIT = VERR_Z_MAX;
+                }
+                /* DVPH_CAND is the inserted VOLTAGE DIFFERENCE deviation.
+                 * It is not calibrated as the physical AC phase voltage. */
+                DVSUM_CAND = VSUM_CAND - VSUM_BASE;
+                ABS_DVPH = DVPH_CAND;
+                if (ABS_DVPH < 0.0) ABS_DVPH = -ABS_DVPH;
+                ABS_DVSUM = DVSUM_CAND;
+                if (ABS_DVSUM < 0.0) ABS_DVSUM = -ABS_DVSUM;
+
+                if (ABS_DVPH > VERR_LIMIT) CAND_OK = 0;
+                if ((PHASE_MODE[PHASE] == 0) &&
+                    (ABS_DVSUM > VSUM_Z_MAX)) CAND_OK = 0;
+                /* Preserve the P/N arm-sum during a SiC role transfer.
+                 * Without this check, opposite-SiC complementary ON can add
+                 * two SM voltages to the arm sum while Vupper-Vlower stays fixed. */
+                if ((PN_SUM_POLICY >= 1) &&
+                    ((C_MODE[CIDX] == 1) || (C_MODE[CIDX] == 2)))
+                {
+                    if (ABS_DVSUM > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                }
+                if ((PN_SUM_POLICY >= 2) && (C_MODE[CIDX] == 3))
+                {
+                    if (ABS_DVSUM > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                }
+
+                /* Both PWM branches MUST be voltage-feasible in Mode 1/2.
+                 * Mode 1 b1=1 changes U: SiU replaces SiC1.
+                 * Mode 1 b1=0 changes L: SiC6 replaces SiL.
+                 * Mode 2 b6=1 changes L: SiL replaces SiC6.
+                 * Mode 2 b6=0 changes U: SiC1 replaces SiU.
+                 * Checks use the same measured SM voltages, not nominal 125 V. */
+                if (C_MODE[CIDX] == 1)
+                {
+                    ALT_DEV1 = VC[PHASE][C_UCODE[CIDX]] - VC[PHASE][1];
+                    ALT_DEV2 = VC[PHASE][6] - VC[PHASE][C_LCODE[CIDX]];
+                    ABS_ALT1 = ALT_DEV1;
+                    if (ABS_ALT1 < 0.0) ABS_ALT1 = -ABS_ALT1;
+                    ABS_ALT2 = ALT_DEV2;
+                    if (ABS_ALT2 < 0.0) ABS_ALT2 = -ABS_ALT2;
+                    if (ABS_ALT1 > VERR_PN_MAX) CAND_OK = 0;
+                    if (ABS_ALT2 > VERR_PN_MAX) CAND_OK = 0;
+                    if (ABS_ALT1 > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                    if (ABS_ALT2 > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                }
+                else if (C_MODE[CIDX] == 2)
+                {
+                    ALT_DEV1 = VC[PHASE][C_LCODE[CIDX]] - VC[PHASE][6];
+                    ALT_DEV2 = VC[PHASE][1] - VC[PHASE][C_UCODE[CIDX]];
+                    ABS_ALT1 = ALT_DEV1;
+                    if (ABS_ALT1 < 0.0) ABS_ALT1 = -ABS_ALT1;
+                    ABS_ALT2 = ALT_DEV2;
+                    if (ABS_ALT2 < 0.0) ABS_ALT2 = -ABS_ALT2;
+                    if (ABS_ALT1 > VERR_PN_MAX) CAND_OK = 0;
+                    if (ABS_ALT2 > VERR_PN_MAX) CAND_OK = 0;
+                    if (ABS_ALT1 > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                    if (ABS_ALT2 > VSUM_PN_TRANSFER_MAX) CAND_OK = 0;
+                }
+
+                for (k = 1; k <= 6; k++)
+                {
+                    if ((k == 1) || (k == 6))
+                    {
+                        CAP_CUR = C_SIC;
+                    }
+                    else
+                    {
+                        CAP_CUR = C_SI;
+                    }
+                    if (k <= 3)
+                    {
+                        ARM_CUR = SIGN_U*I_U[PHASE];
+                    }
+                    else
+                    {
+                        ARM_CUR = SIGN_L*I_L[PHASE];
+                    }
+                    DV_CUR = C_GATE[CIDX][k]*ARM_CUR*
+                             IV_UNIT_GAIN*T_PRED/CAP_CUR;
+                    VP_CAND[k] = VC[PHASE][k] + DV_CUR;
+                    if ((VP_CAND[k] <= V_HARD_LOW) ||
+                        (VP_CAND[k] >= V_HARD_HIGH)) CAND_OK = 0;
+                    SQ1 = VP_CAND[k]/VSM_REF;
+                    EN_CAND[k] = SQ1*SQ1;
+                }
+
+                SQ1 = EN_CAND[2] - EN_CAND[3];
+                SQ2 = EN_CAND[4] - EN_CAND[5];
+                DSI_CAND = 0.5*(SQ1*SQ1 + SQ2*SQ2)/(E_NORM*E_NORM);
+                SQ1 = (EN_CAND[1] - EN_CAND[6])/E_NORM;
+                DSIC_CAND = SQ1*SQ1;
+                SQ1 = (0.5*(EN_CAND[1] + EN_CAND[6]) -
+                       0.25*(EN_CAND[2] + EN_CAND[3] +
+                             EN_CAND[4] + EN_CAND[5]))/E_NORM;
+                DGROUP_CAND = SQ1*SQ1;
+                JABS_CAND = 0.0;
+                for (k = 1; k <= 6; k++)
+                {
+                    SQ1 = (VP_CAND[k] - VSM_REF)/BAL_ON;
+                    JABS_CAND = JABS_CAND + SQ1*SQ1/6.0;
+                }
+                J_BAL_CAND = W_SI*DSI_CAND + W_SIC*DSIC_CAND +
+                             W_GROUP*DGROUP_CAND + W_ABS*JABS_CAND;
+
+                /* Balancing candidates may not worsen the integrated
+                 * three-layer energy metric. */
+                if (J_BAL_CAND >= J_BAL_BASE) CAND_OK = 0;
+
+                EVOUT = ABS_DVPH/VERR_LIMIT;
+                EVSUM = 0.0;
+                if (PHASE_MODE[PHASE] == 0)
+                {
+                    EVSUM = ABS_DVSUM/VSUM_Z_MAX;
+                }
+                else if (PN_SUM_POLICY >= 1)
+                {
+                    /* Penalize common-mode/arm-sum disturbances in P/N too. */
+                    EVSUM = ABS_DVSUM/VSUM_PN_TRANSFER_MAX;
+                }
+                ABS_VSEC_NEW = VSEC_ACC[PHASE] + DVPH_CAND*T_PRED;
+                if (ABS_VSEC_NEW < 0.0) ABS_VSEC_NEW = -ABS_VSEC_NEW;
+                ABS_VSEC_OLD = VSEC_ACC[PHASE];
+                if (ABS_VSEC_OLD < 0.0) ABS_VSEC_OLD = -ABS_VSEC_OLD;
+                EVSEC_CAND = ABS_VSEC_NEW/VSEC_NORM;
+                ESW = (double)N_SW/6.0;
+
+                /* Do not let volt-second error grow beyond the hard band.
+                 * A candidate already outside that band is still allowed if
+                 * it strictly reduces the accumulated magnitude. */
+                if (ABS_VSEC_NEW > VSEC_HARD)
+                {
+                    if (ABS_VSEC_NEW >= ABS_VSEC_OLD) CAND_OK = 0;
+                }
+
+                J_CAND = J_BAL_CAND + W_VOUT*(EVOUT*EVOUT) +
+                         W_VSUM*(EVSUM*EVSUM) + W_VSEC*(EVSEC_CAND*EVSEC_CAND) +
+                         W_SW*ESW;
+                GAIN = J_BASE - J_CAND;
+
+                if ((CAND_OK == 1) && (GAIN > BEST_GAIN))
+                {
+                    BEST_GAIN = GAIN;
+                    BEST_PHASE = PHASE;
+                    BEST_MODE = C_MODE[CIDX];
+                    BEST_U = C_UCODE[CIDX];
+                    BEST_L = C_LCODE[CIDX];
+                    BEST_SIGN_U = CUR_SIGN_U;
+                    BEST_SIGN_L = CUR_SIGN_L;
+                }
+            }
+        }
+
+        if (BEST_MODE > 0)
+        {
+            SEL_PHASE = BEST_PHASE;
+            SEL_MODE = BEST_MODE;
+            SEL_U = BEST_U;
+            SEL_L = BEST_L;
+            SEL_SIGN_U = BEST_SIGN_U;
+            SEL_SIGN_L = BEST_SIGN_L;
+            HOLD_COUNT = 0;
+        }
+        else
+        {
+            SEL_PHASE = 0;
+            SEL_MODE = 0;
+            SEL_U = 0;
+            SEL_L = 0;
+            SEL_SIGN_U = 0;
+            SEL_SIGN_L = 0;
+            HOLD_COUNT = 0;
+        }
+    }
+}
+
+/*=============================================================================
+ * Apply the single globally latched balancing rule to the live base PWM gates.
+ * Final PWM gates are never latched; only the selected rule/order is stored.
+ *===========================================================================*/
+if ((PROTECT_MODE == 0) && (SEL_MODE > 0) &&
+    (PARAM_OK == 1) && (GLOBAL_DEV > BAL_OFF) &&
+    (SEL_PHASE >= 1) && (SEL_PHASE <= 3))
+{
+    ACTION_OK = 1;
+    CUR_SIGN_U = 0;
+    CUR_SIGN_L = 0;
+    if (SIGN_U*I_U[SEL_PHASE] > I_DIR_EPS) CUR_SIGN_U = 1;
+    if (SIGN_U*I_U[SEL_PHASE] < -I_DIR_EPS) CUR_SIGN_U = -1;
+    if (SIGN_L*I_L[SEL_PHASE] > I_DIR_EPS) CUR_SIGN_L = 1;
+    if (SIGN_L*I_L[SEL_PHASE] < -I_DIR_EPS) CUR_SIGN_L = -1;
+
+    if ((CUR_SIGN_U != SEL_SIGN_U) ||
+        (CUR_SIGN_L != SEL_SIGN_L)) ACTION_OK = 0;
+    ABS_IU = I_U[SEL_PHASE];
+    if (ABS_IU < 0.0) ABS_IU = -ABS_IU;
+    ABS_IL = I_L[SEL_PHASE];
+    if (ABS_IL < 0.0) ABS_IL = -ABS_IL;
+    if ((ABS_IU > I_BAL_MAX) ||
+        (ABS_IL > I_BAL_MAX)) ACTION_OK = 0;
+
+    for (k = 1; k <= 6; k++)
+    {
+        G_TEST[k] = G_BASE[SEL_PHASE][k];
+    }
+
+    if (SEL_MODE == 1)
+    {
+        if ((PHASE_MODE[SEL_PHASE] != 1) ||
+            (SEL_U < 2) || (SEL_U > 3) ||
+            (SEL_L < 4) || (SEL_L > 5))
+        {
+            ACTION_OK = 0;
+        }
+        else if ((G_BASE[SEL_PHASE][6] != 0) ||
+                 (G_BASE[SEL_PHASE][SEL_U] != 0) ||
+                 (G_BASE[SEL_PHASE][SEL_L] != 1))
+        {
+            ACTION_OK = 0;
+        }
+        else
+        {
+            PWM_EXPECTED = G_BASE[SEL_PHASE][1];
+            G_TEST[1] = 0;
+            if (PWM_EXPECTED == 1)
+            {
+                G_TEST[SEL_U] = 1;
+            }
+            else
+            {
+                G_TEST[SEL_L] = 0;
+                G_TEST[6] = 1;
+            }
+        }
+    }
+    else if (SEL_MODE == 2)
+    {
+        if ((PHASE_MODE[SEL_PHASE] != -1) ||
+            (SEL_U < 2) || (SEL_U > 3) ||
+            (SEL_L < 4) || (SEL_L > 5))
+        {
+            ACTION_OK = 0;
+        }
+        else if ((G_BASE[SEL_PHASE][1] != 0) ||
+                 (G_BASE[SEL_PHASE][SEL_U] != 1) ||
+                 (G_BASE[SEL_PHASE][SEL_L] != 0))
+        {
+            ACTION_OK = 0;
+        }
+        else
+        {
+            PWM_EXPECTED = G_BASE[SEL_PHASE][6];
+            G_TEST[6] = 0;
+            if (PWM_EXPECTED == 1)
+            {
+                G_TEST[SEL_L] = 1;
+            }
+            else
+            {
+                G_TEST[SEL_U] = 0;
+                G_TEST[1] = 1;
+            }
+        }
+    }
+    else if (SEL_MODE == 3)
+    {
+        if (((PHASE_MODE[SEL_PHASE] != 1) && (PHASE_MODE[SEL_PHASE] != -1)) ||
+            (SEL_U < 1) || (SEL_U > 3) ||
+            (SEL_L < 4) || (SEL_L > 6))
+        {
+            ACTION_OK = 0;
+        }
+        else if ((G_BASE[SEL_PHASE][SEL_U] != 0) ||
+                 (G_BASE[SEL_PHASE][SEL_L] != 0))
+        {
+            ACTION_OK = 0;
+        }
+        else
+        {
+            G_TEST[SEL_U] = 1;
+            G_TEST[SEL_L] = 1;
+        }
+    }
+    else if (SEL_MODE == 4)
+    {
+        if ((PHASE_MODE[SEL_PHASE] != 0) ||
+            (SEL_U < 0) || (SEL_U > 7) ||
+            (SEL_L < 0) || (SEL_L > 7))
+        {
+            ACTION_OK = 0;
+        }
+        else
+        {
+            N_U = 0;
+            N_L = 0;
+            for (k = 1; k <= 3; k++)
+            {
+                N_U = N_U + G_BASE[SEL_PHASE][k];
+            }
+            for (k = 4; k <= 6; k++)
+            {
+                N_L = N_L + G_BASE[SEL_PHASE][k];
+            }
+            MASK_COUNT_U = (SEL_U % 2) + ((SEL_U/2) % 2) + ((SEL_U/4) % 2);
+            MASK_COUNT_L = (SEL_L % 2) + ((SEL_L/2) % 2) + ((SEL_L/4) % 2);
+            if ((MASK_COUNT_U != N_U) ||
+                (MASK_COUNT_L != N_L))
+            {
+                ACTION_OK = 0;
+            }
+            else
+            {
+                G_TEST[1] = SEL_U % 2;
+                G_TEST[2] = (SEL_U/2) % 2;
+                G_TEST[3] = (SEL_U/4) % 2;
+                G_TEST[4] = SEL_L % 2;
+                G_TEST[5] = (SEL_L/2) % 2;
+                G_TEST[6] = (SEL_L/4) % 2;
+            }
+        }
+    }
+    else if (SEL_MODE == 5)
+    {
+        /* Re-evaluate the Z-state added upper/lower pair against LIVE base gates. */
+        if ((PHASE_MODE[SEL_PHASE] != 0) ||
+            (Z_EXTRA_PAIR_ENABLE != 1) ||
+            (SEL_U < 1) || (SEL_U > 3) ||
+            (SEL_L < 4) || (SEL_L > 6))
+        {
+            ACTION_OK = 0;
+        }
+        else if ((G_BASE[SEL_PHASE][SEL_U] != 0) ||
+                 (G_BASE[SEL_PHASE][SEL_L] != 0))
+        {
+            ACTION_OK = 0;
+        }
+        else
+        {
+            G_TEST[SEL_U] = 1;
+            G_TEST[SEL_L] = 1;
+        }
+    }
+    else
+    {
+        ACTION_OK = 0;
+    }
+
+    /* Live measured-voltage safety filter before the selected rule owns gates. */
+    if (ACTION_OK == 1)
+    {
+        VNET_BASE = 0.0;
+        VNET_CAND = 0.0;
+        VSUM_BASE = 0.0;
+        VSUM_CAND = 0.0;
+        N_SW = 0;
+        for (k = 1; k <= 3; k++)
+        {
+            VNET_BASE = VNET_BASE +
+                        G_BASE[SEL_PHASE][k]*VC[SEL_PHASE][k];
+            VNET_CAND = VNET_CAND + G_TEST[k]*VC[SEL_PHASE][k];
+            VSUM_BASE = VSUM_BASE +
+                        G_BASE[SEL_PHASE][k]*VC[SEL_PHASE][k];
+            VSUM_CAND = VSUM_CAND + G_TEST[k]*VC[SEL_PHASE][k];
+            TEMP_INT = G_TEST[k] - G_BASE[SEL_PHASE][k];
+            if (TEMP_INT < 0) TEMP_INT = -TEMP_INT;
+            N_SW = N_SW + TEMP_INT;
+        }
+        for (k = 4; k <= 6; k++)
+        {
+            VNET_BASE = VNET_BASE -
+                        G_BASE[SEL_PHASE][k]*VC[SEL_PHASE][k];
+            VNET_CAND = VNET_CAND - G_TEST[k]*VC[SEL_PHASE][k];
+            VSUM_BASE = VSUM_BASE +
+                        G_BASE[SEL_PHASE][k]*VC[SEL_PHASE][k];
+            VSUM_CAND = VSUM_CAND + G_TEST[k]*VC[SEL_PHASE][k];
+            TEMP_INT = G_TEST[k] - G_BASE[SEL_PHASE][k];
+            if (TEMP_INT < 0) TEMP_INT = -TEMP_INT;
+            N_SW = N_SW + TEMP_INT;
+        }
+        if (N_SW == 0) ACTION_OK = 0;
+
+        DVPH_CAND = VNET_CAND - VNET_BASE;
+        VERR_LIMIT = VERR_PN_MAX;
+        if (PHASE_MODE[SEL_PHASE] == 0)
+        {
+            VERR_LIMIT = VERR_Z_MAX;
+        }
+        DVSUM_CAND = VSUM_CAND - VSUM_BASE;
+        ABS_DVPH = DVPH_CAND;
+        if (ABS_DVPH < 0.0) ABS_DVPH = -ABS_DVPH;
+        ABS_DVSUM = DVSUM_CAND;
+        if (ABS_DVSUM < 0.0) ABS_DVSUM = -ABS_DVSUM;
+
+        if (ABS_DVPH > VERR_LIMIT) ACTION_OK = 0;
+        if ((PHASE_MODE[SEL_PHASE] == 0) &&
+            (ABS_DVSUM > VSUM_Z_MAX)) ACTION_OK = 0;
+        /* Re-check the P/N sum with LIVE measured capacitor voltages. */
+        if ((PN_SUM_POLICY >= 1) &&
+            ((SEL_MODE == 1) || (SEL_MODE == 2)))
+        {
+            if (ABS_DVSUM > VSUM_PN_TRANSFER_MAX) ACTION_OK = 0;
+        }
+        if ((PN_SUM_POLICY >= 2) && (SEL_MODE == 3))
+        {
+            if (ABS_DVSUM > VSUM_PN_TRANSFER_MAX) ACTION_OK = 0;
+        }
+
+        /* Retain the both-PWM-branch constraint at LIVE gate application. */
+        if (SEL_MODE == 1)
+        {
+            ALT_DEV1 = VC[SEL_PHASE][SEL_U] - VC[SEL_PHASE][1];
+            ALT_DEV2 = VC[SEL_PHASE][6] - VC[SEL_PHASE][SEL_L];
+            ABS_ALT1 = ALT_DEV1;
+            if (ABS_ALT1 < 0.0) ABS_ALT1 = -ABS_ALT1;
+            ABS_ALT2 = ALT_DEV2;
+            if (ABS_ALT2 < 0.0) ABS_ALT2 = -ABS_ALT2;
+            if ((ABS_ALT1 > VERR_PN_MAX) ||
+                (ABS_ALT2 > VERR_PN_MAX) ||
+                (ABS_ALT1 > VSUM_PN_TRANSFER_MAX) ||
+                (ABS_ALT2 > VSUM_PN_TRANSFER_MAX)) ACTION_OK = 0;
+        }
+        else if (SEL_MODE == 2)
+        {
+            ALT_DEV1 = VC[SEL_PHASE][SEL_L] - VC[SEL_PHASE][6];
+            ALT_DEV2 = VC[SEL_PHASE][1] - VC[SEL_PHASE][SEL_U];
+            ABS_ALT1 = ALT_DEV1;
+            if (ABS_ALT1 < 0.0) ABS_ALT1 = -ABS_ALT1;
+            ABS_ALT2 = ALT_DEV2;
+            if (ABS_ALT2 < 0.0) ABS_ALT2 = -ABS_ALT2;
+            if ((ABS_ALT1 > VERR_PN_MAX) ||
+                (ABS_ALT2 > VERR_PN_MAX) ||
+                (ABS_ALT1 > VSUM_PN_TRANSFER_MAX) ||
+                (ABS_ALT2 > VSUM_PN_TRANSFER_MAX)) ACTION_OK = 0;
+        }
+    }
+
+    if (ACTION_OK == 1)
+    {
+        for (k = 1; k <= 6; k++)
+        {
+            G_FINAL[SEL_PHASE][k] = G_TEST[k];
+        }
+    }
+}
+
+/*=============================================================================
+ * Carrier-independent global Full NLM protection
+ * This block is deliberately outside every PWM_FLAG condition.
+ *===========================================================================*/
+if (PROTECT_MODE == 1)
+{
+    for (PHASE = 1; PHASE <= 3; PHASE++)
+    {
+        for (k = 1; k <= 6; k++)
+        {
+            G_FINAL[PHASE][k] = 0;
+        }
+
+        for (ARM = 1; ARM <= 2; ARM++)
+        {
+            if (ARM == 1)
+            {
+                IDX1 = 1;
+                IDX2 = 2;
+                IDX3 = 3;
+                VREF_CUR = VREF_U[PHASE];
+                ARM_CUR = SIGN_U*I_U[PHASE];
+            }
+            else
+            {
+                IDX1 = 4;
+                IDX2 = 5;
+                IDX3 = 6;
+                VREF_CUR = VREF_L[PHASE];
+                ARM_CUR = SIGN_L*I_L[PHASE];
+            }
+
+            N_CMD = (int)(VREF_CUR/lv1 + 0.5);
+            if (N_CMD < 0) N_CMD = 0;
+            if (N_CMD > 3) N_CMD = 3;
+
+            MIN_IDX = IDX1;
+            MAX_IDX = IDX1;
+            if (VC[PHASE][IDX2] < VC[PHASE][MIN_IDX]) MIN_IDX = IDX2;
+            if (VC[PHASE][IDX3] < VC[PHASE][MIN_IDX]) MIN_IDX = IDX3;
+            if (VC[PHASE][IDX2] > VC[PHASE][MAX_IDX]) MAX_IDX = IDX2;
+            if (VC[PHASE][IDX3] > VC[PHASE][MAX_IDX]) MAX_IDX = IDX3;
+
+            if (N_CMD == 3)
+            {
+                G_FINAL[PHASE][IDX1] = 1;
+                G_FINAL[PHASE][IDX2] = 1;
+                G_FINAL[PHASE][IDX3] = 1;
+            }
+            else if (N_CMD == 2)
+            {
+                G_FINAL[PHASE][IDX1] = 1;
+                G_FINAL[PHASE][IDX2] = 1;
+                G_FINAL[PHASE][IDX3] = 1;
+                if (ARM_CUR > 0.0)
+                {
+                    /* Charging: exclude highest, insert two lowest. */
+                    G_FINAL[PHASE][MAX_IDX] = 0;
+                }
+                else
+                {
+                    /* Discharging: exclude lowest, insert two highest. */
+                    G_FINAL[PHASE][MIN_IDX] = 0;
+                }
+            }
+            else if (N_CMD == 1)
+            {
+                if (ARM_CUR > 0.0)
+                {
+                    G_FINAL[PHASE][MIN_IDX] = 1;
+                }
+                else
+                {
+                    G_FINAL[PHASE][MAX_IDX] = 1;
+                }
+            }
+        }
+    }
+}
+
+/*=============================================================================
+ * Actual balancing-induced phase volt-second accumulation
+ *===========================================================================*/
+if (PROTECT_MODE == 0)
+{
+    for (PHASE = 1; PHASE <= 3; PHASE++)
+    {
+        VNET_BASE = 0.0;
+        VNET_CAND = 0.0;
+        for (k = 1; k <= 3; k++)
+        {
+            VNET_BASE = VNET_BASE + G_BASE[PHASE][k]*VC[PHASE][k];
+            VNET_CAND = VNET_CAND + G_FINAL[PHASE][k]*VC[PHASE][k];
+        }
+        for (k = 4; k <= 6; k++)
+        {
+            VNET_BASE = VNET_BASE - G_BASE[PHASE][k]*VC[PHASE][k];
+            VNET_CAND = VNET_CAND - G_FINAL[PHASE][k]*VC[PHASE][k];
+        }
+        DVPH_CAND = VNET_CAND - VNET_BASE;
+        /* VSEC_ACC integrates the INSERTED VDIFF deviation (not AC phase V). */
+        if (PHASE_MODE[PHASE] == 99) DVPH_CAND = 0.0;
+        VSEC_ACC[PHASE] = VSEC_ACC[PHASE] + DVPH_CAND*DT_STEP;
+    }
+}
+
+/*=============================================================================
+ * Outputs
+ *===========================================================================*/
+Sa1 = G_FINAL[1][1];
+Sa2 = G_FINAL[1][2];
+Sa3 = G_FINAL[1][3];
+Sa4 = G_FINAL[1][4];
+Sa5 = G_FINAL[1][5];
+Sa6 = G_FINAL[1][6];
+
+Sb1 = G_FINAL[2][1];
+Sb2 = G_FINAL[2][2];
+Sb3 = G_FINAL[2][3];
+Sb4 = G_FINAL[2][4];
+Sb5 = G_FINAL[2][5];
+Sb6 = G_FINAL[2][6];
+
+Sc1 = G_FINAL[3][1];
+Sc2 = G_FINAL[3][2];
+Sc3 = G_FINAL[3][3];
+Sc4 = G_FINAL[3][4];
+Sc5 = G_FINAL[3][5];
+Sc6 = G_FINAL[3][6];
+
+/*=============================================================================
+ * Persistent-state writeback (was STORI/STORF writeback)
+ * All other persistent values are STATIC and already hold their new values.
+ *===========================================================================*/
+PREV_CARRIER_HIGH = CARRIER_HIGH;
+FIRST_STEP = 0;
+TIME_NOW = TIME_NOW + DT_STEP;
+
+// ------------ End of CODE: Section -------------
